@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bilibili类原生查看对话
 // @namespace    https://github.com/luolisama/bilibili-native-dialog
-// @version      0.5.12
+// @version      0.5.13
 // @author       luolisama
 // @downloadURL  https://github.com/luolisama/bilibili-native-dialog/raw/refs/heads/main/bilibili-native-dialog.user.js?download=1
 // @updateURL    https://github.com/luolisama/bilibili-native-dialog/raw/refs/heads/main/bilibili-native-dialog.user.js?download=1
@@ -56,6 +56,9 @@
         routeKey: location.href,
         dialogCache: new Map(),
         pageReplyHosts: new Map(),
+        dialogLinks: new WeakMap(),
+        commentSections: new Set(),
+        maintenanceTicks: 0,
         pageActionRoots: new WeakSet(),
         activePanel: null,
         activeAbortController: null,
@@ -340,19 +343,33 @@
 
     function isReplyActionElement(element) {
         if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
-        const text = normalizedText(element);
-        if (text !== '回复') return false;
-
         const tagName = safeString(element.localName).toLowerCase();
         const role = safeString(element.getAttribute?.('role')).toLowerCase();
         const className = safeString(element.getAttribute?.('class')).toLowerCase();
         const isInteractiveTag = tagName === 'button' || tagName === 'a';
         const isInteractiveRole = role === 'button';
         const looksLikeAction = /reply|action|opera|footer|interaction|info/.test(className);
-        return isInteractiveTag || isInteractiveRole || looksLikeAction;
+        if (!(isInteractiveTag || isInteractiveRole || looksLikeAction)) return false;
+
+        // 现行评论组件的 #reply 不随界面语言变化。只在它自己的操作栏内认这个 id。
+        if ((isInteractiveTag || isInteractiveRole)
+            && element.getRootNode?.()?.host?.localName === 'bili-comment-action-buttons-renderer'
+            && element.closest?.('#reply')) return true;
+        return /^(回复|回覆|reply)$/i.test(normalizedText(element));
     }
 
     function findReplyAction(root) {
+        // 优先选择原生操作栏，避免正文里恰好叫「回复」的链接抢走挂载点。
+        const toolbar = findNativeDescendant(root, 'bili-comment-action-buttons-renderer');
+        const actionRoot = toolbar?.shadowRoot;
+        const container = actionRoot?.getElementById?.('reply');
+        const button = container?.matches?.('button, a, [role="button"]')
+            ? container : container?.querySelector?.('button, a, [role="button"]');
+        if (button) return { element: button, root: actionRoot };
+        return findLegacyReplyAction(root);
+    }
+
+    function findLegacyReplyAction(root) {
         if (!root?.querySelectorAll) return null;
 
         for (const element of root.querySelectorAll('*')) {
@@ -361,7 +378,7 @@
             }
             if (element.shadowRoot) {
                 observeRoot(element.shadowRoot);
-                const nested = findReplyAction(element.shadowRoot);
+                const nested = findLegacyReplyAction(element.shadowRoot);
                 if (nested) return nested;
             }
         }
@@ -438,14 +455,19 @@
         link.type = 'button';
         link.className = LINK_CLASS;
         link.textContent = '查看对话';
-        link.setAttribute('data-bdv-key', `${info.oid}:${info.root}:${info.dialog}:${info.rpid}`);
+        link.setAttribute('data-bdv-key', dialogLinkKey(info));
         link.setAttribute('aria-label', '查看这条回复所属的对话');
 
         const open = (event) => {
             event.preventDefault();
             event.stopPropagation();
             if (link.getAttribute('aria-busy') === 'true') return;
-            openDialogPanel(info, link);
+            const live = extractReplyData(host);
+            if (!live || dialogLinkKey(live) !== dialogLinkKey(info)) {
+                insertDialogLink(host, live);
+                return;
+            }
+            openDialogPanel(live, link);
         };
 
         link.addEventListener('click', open);
@@ -457,15 +479,30 @@
         return link;
     }
 
+    function dialogLinkKey(info) {
+        if (!info?.rpid || !info.root || info.root === '0' || !info.type
+            || !info.dialog || info.dialog === '0' || info.dialog === info.rpid) return '';
+        return [info.type, info.oid, info.root, info.dialog, info.rpid].join(':');
+    }
+
     function insertDialogLink(host, info) {
-        if (!info || !info.rpid || !info.root || info.root === '0' || !info.type) return;
-        if (!info.dialog || info.dialog === '0' || info.dialog === info.rpid) return;
+        const key = dialogLinkKey(info);
+        const old = state.dialogLinks.get(host);
+        if (old) {
+            if (old.isConnected && old.getAttribute('data-bdv-key') === key) return;
+            old.remove();
+            state.dialogLinks.delete(host);
+        }
+        if (!key) return;
 
         const shadowRoot = host.shadowRoot;
         if (!shadowRoot) return;
 
-        const key = `${info.oid}:${info.root}:${info.dialog}:${info.rpid}`;
-        if (findExistingLink(shadowRoot, key)) return;
+        const existing = findExistingLink(shadowRoot, key);
+        if (existing) {
+            state.dialogLinks.set(host, existing);
+            return;
+        }
 
         const action = findReplyAction(shadowRoot);
         if (!action?.element) return;
@@ -477,6 +514,7 @@
         } else {
             action.root.appendChild(link);
         }
+        state.dialogLinks.set(host, link);
     }
 
     function processReplyHost(host) {
@@ -485,7 +523,10 @@
         // 标记后跳过扫描，避免在弹窗自己的评论行里再次插入“查看对话”。
         if (host.getAttribute?.('data-bdv-dialog-native') === 'true') return;
         const info = extractReplyData(host);
-        if (!info) return;
+        if (!info) {
+            insertDialogLink(host, null);
+            return;
+        }
         // 记录页面原评论实例。弹窗里的原生 renderer 没有 B 站评论树上下文，
         // 互动时需要把点击转发给这个仍挂在页面评论树中的实例。
         if (host.isConnected) {
@@ -557,6 +598,7 @@
     }
 
     function handleMutationRecords(records) {
+        if (document.hidden) return; // 回到前台会完整发现一次。
         const nodes = [];
         let hasUsefulNode = false;
 
@@ -598,12 +640,14 @@
         if (!isScanNode(node)) return;
 
         if (node.nodeType === Node.ELEMENT_NODE) {
+            if (node.localName === 'bili-comments') state.commentSections.add(node);
             if (isReplyHost(node)) processReplyHost(node);
             if (node.shadowRoot) visitRoot(node.shadowRoot);
         }
 
         if (!node.querySelectorAll) return;
         for (const element of node.querySelectorAll('*')) {
+            if (element.localName === 'bili-comments') state.commentSections.add(element);
             if (isReplyHost(element)) processReplyHost(element);
             if (element.shadowRoot) visitRoot(element.shadowRoot);
         }
@@ -616,6 +660,10 @@
     }
 
     function scan() {
+        if (document.hidden) {
+            state.pendingScanNodes.clear();
+            return;
+        }
         if (state.scanning) return;
         state.scanning = true;
         try {
@@ -707,6 +755,7 @@
                 padding: 8px 20px 18px;
                 overscroll-behavior: contain;
             }
+            .bdv-dialog-preview-line { margin: 0; padding: 9px 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
             .bdv-dialog-status {
                 padding: 28px 8px;
                 color: #9499a0;
@@ -2821,7 +2870,7 @@
     ) {
         if (!panel || state.activePanel !== panel || !panel.info) return;
         const effectiveDelay = getInteractionSyncDelay(pending, delay);
-        if (pending?.timer !== null) window.clearTimeout(pending.timer);
+        if (pending?.timer != null) window.clearTimeout(pending.timer);
         if (!pending && panel.refreshTimer !== null) {
             window.clearTimeout(panel.refreshTimer);
             panel.refreshTimer = null;
@@ -3042,6 +3091,31 @@
         return renderer;
     }
 
+    function appendLoadIssue(panel, info, message, retryable = true) {
+        const status = createTextElement('div', 'bdv-dialog-status bdv-dialog-error', message);
+        if (retryable) {
+            const retry = createTextElement('button', '', '重新读取');
+            retry.type = 'button';
+            retry.addEventListener('click', () => {
+                if (state.activePanel === panel) openDialogPanel(info);
+            });
+            status.append(' ', retry);
+        }
+        panel.body.appendChild(status);
+    }
+
+    function renderFirstPagePreview(panel, replies) {
+        // 只读首屏：翻页时就能读，不提前启用可能被重绘的赞、踩或输入框。
+        const preview = document.createDocumentFragment();
+        preview.appendChild(createTextElement('div', 'bdv-dialog-status', '已读到第一批回复，正在加载后续对话……'));
+        for (const reply of replies.slice(0, CONFIG.pageSize)) {
+            const author = safeString(reply.member?.uname) || '用户';
+            const message = safeString(reply.content?.message) || '（非文字回复）';
+            preview.appendChild(createTextElement('p', 'bdv-dialog-preview-line', `${author}：${message}`));
+        }
+        panel.body.replaceChildren(preview);
+    }
+
     function renderDialogItems(panel, replies, info) {
         const body = panel.body;
         const currentRpid = info.rpid;
@@ -3052,7 +3126,11 @@
         hideReplyComposer(panel);
 
         if (!replies.length) {
-            body.appendChild(createTextElement('div', 'bdv-dialog-status', '没有找到可显示的对话内容'));
+            if (replies.incompleteReason) {
+                appendLoadIssue(panel, info, replies.incompleteReason, !replies.pageLimit);
+            } else {
+                body.appendChild(createTextElement('div', 'bdv-dialog-status', '没有找到可显示的对话内容'));
+            }
             return;
         }
 
@@ -3078,12 +3156,8 @@
             panel.items.set(reply.rpid, { reply, item, renderer });
         }
         body.appendChild(fragment);
-        if (replies.truncated) {
-            body.appendChild(createTextElement(
-                'div',
-                'bdv-dialog-status bdv-dialog-error',
-                '对话较长，已达到加载上限，列表可能不是完整内容'
-            ));
+        if (replies.incompleteReason) {
+            appendLoadIssue(panel, info, replies.incompleteReason, !replies.pageLimit);
         }
     }
 
@@ -3376,8 +3450,15 @@
         }
     }
 
-    async function fetchAllDialog(info, signal) {
+    function readDialogFloor(value) {
+        if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
+        const floor = Number(value);
+        return Number.isSafeInteger(floor) && floor >= 0 ? floor : null;
+    }
+
+    async function fetchAllDialog(info, signal, onFirstPage) {
         const resolvedOid = await resolveOid(info, signal);
+        signal?.throwIfAborted();
         const cacheKey = dialogCacheKey(info, resolvedOid);
         const cached = state.dialogCache.get(cacheKey);
         if (cached && Date.now() - cached.timestamp < CONFIG.cacheTtlMs) return cached.replies;
@@ -3385,13 +3466,27 @@
         const replies = [];
         const seen = new Set();
         let minFloor = 0;
-        let previousMaxFloor = -1;
         let dialogMaxFloor = null;
-        let reachedDialogEnd = false;
+        let previewShown = false;
+        let reason = '';
+        let pageLimit = false;
 
         for (let page = 0; page < CONFIG.maxPages; page += 1) {
-            const data = await fetchDialogPage({ ...info, oid: resolvedOid }, minFloor, signal);
-            const pageReplies = Array.isArray(data.replies) ? data.replies : [];
+            let data;
+            try {
+                data = await fetchDialogPage({ ...info, oid: resolvedOid }, minFloor, signal);
+            } catch (error) {
+                if (signal?.aborted || !replies.length) throw error;
+                reason = '后续页请求失败，当前只显示已读到的部分。';
+                break;
+            }
+            signal?.throwIfAborted();
+            const raw = data?.replies;
+            if (raw !== null && !Array.isArray(raw)) {
+                reason = '没有读到有效的回复列表，对话可能不完整。';
+                break;
+            }
+            const pageReplies = raw || [];
             for (const rawReply of pageReplies) {
                 const reply = normalizeReplyData(rawReply, resolvedOid, info.type);
                 if (reply && !seen.has(reply.rpid)) {
@@ -3399,37 +3494,35 @@
                     replies.push(reply);
                 }
             }
-
-            const cursorMax = Number(data.cursor?.max_floor);
-            const currentDialogMax = Number(data.dialog?.max_floor);
-            if (Number.isFinite(currentDialogMax)) dialogMaxFloor = currentDialogMax;
-            if (!Number.isFinite(cursorMax)) {
-                reachedDialogEnd = true;
+            const cursorMax = readDialogFloor(data.cursor?.max_floor);
+            dialogMaxFloor = readDialogFloor(data.dialog?.max_floor) ?? dialogMaxFloor;
+            if (cursorMax !== null && dialogMaxFloor !== null && cursorMax >= dialogMaxFloor) break;
+            // 首次明确返回零楼层可为空；缺失两个游标不能把不明状态当作读完。
+            if (!pageReplies.length && !replies.length && (dialogMaxFloor === 0
+                || (dialogMaxFloor === null && cursorMax === 0))) break;
+            if (cursorMax === null || cursorMax < minFloor || !Number.isSafeInteger(cursorMax + 1)) {
+                reason = '分页位置缺失或没有前进，当前只显示已读到的部分。';
                 break;
             }
-            if (cursorMax <= previousMaxFloor) {
-                reachedDialogEnd = true;
+            if (page + 1 === CONFIG.maxPages) {
+                pageLimit = true;
+                reason = '对话太长，已到本次读取上限；这里只显示前面一部分。';
                 break;
             }
-            previousMaxFloor = cursorMax;
-            if (dialogMaxFloor !== null && cursorMax >= dialogMaxFloor) {
-                reachedDialogEnd = true;
-                break;
+            minFloor = cursorMax + 1;
+            if (onFirstPage && replies.length && !previewShown) {
+                previewShown = true;
+                onFirstPage(replies);
             }
-
-            const nextFloor = cursorMax + 1;
-            if (!Number.isSafeInteger(nextFloor) || nextFloor <= minFloor) break;
-            minFloor = nextFloor;
         }
 
-        if (!reachedDialogEnd) {
-            Object.defineProperty(replies, 'truncated', {
-                value: true,
-                enumerable: false,
-                configurable: true
+        if (reason) {
+            Object.defineProperties(replies, {
+                incompleteReason: { value: reason },
+                pageLimit: { value: pageLimit }
             });
+            return replies; // 半截结果不能伪装成一次成功的缓存命中。
         }
-
         state.dialogCache.set(cacheKey, { timestamp: Date.now(), replies });
         while (state.dialogCache.size > CONFIG.maxDialogCacheEntries) {
             const oldestKey = state.dialogCache.keys().next().value;
@@ -3451,14 +3544,15 @@
         try {
             const resolvedOid = await resolveOid(info, controller.signal);
             const panelInfo = { ...info, oid: resolvedOid };
-            const replies = await fetchAllDialog(panelInfo, controller.signal);
+            const replies = await fetchAllDialog(panelInfo, controller.signal, (firstPage) => {
+                if (state.activePanel === panel && !controller.signal.aborted) renderFirstPagePreview(panel, firstPage);
+            });
             if (state.activePanel !== panel || controller.signal.aborted) return;
             renderDialogItems(panel, replies, panelInfo);
         } catch (error) {
             if (state.activePanel !== panel || controller.signal.aborted) return;
             panel.body.replaceChildren();
-            const status = createTextElement('div', 'bdv-dialog-status bdv-dialog-error', error?.message || '对话加载失败');
-            panel.body.appendChild(status);
+            appendLoadIssue(panel, info, error?.message || '对话加载失败');
         } finally {
             state.interactionControllers.delete(controller);
             if (sourceLink?.isConnected) sourceLink.removeAttribute('aria-busy');
@@ -3474,9 +3568,29 @@
         state.followingPromise = null;
         state.pageMentionCandidates.clear();
         state.pageReplyHosts.clear();
+        state.commentSections.clear();
+        state.maintenanceTicks = 0;
         state.dialogCache.clear();
         closeDialogPanel();
         scheduleFullScan();
+    }
+
+    function scanForMissedChanges() {
+        if (document.hidden) return;
+        handleRouteChange();
+        if (state.fullScanPending) return;
+        // MutationObserver 负责新节点；每 5 秒复查已发现的评论区，每分钟才做一次全站兜底。
+        if (++state.maintenanceTicks >= 12) {
+            state.maintenanceTicks = 0;
+            scheduleFullScan();
+            return;
+        }
+        const sections = [];
+        for (const section of state.commentSections) {
+            if (section.isConnected) sections.push(section);
+            else state.commentSections.delete(section);
+        }
+        if (sections.length) scheduleScan(sections);
     }
 
     function init() {
@@ -3485,11 +3599,12 @@
         document.addEventListener('keydown', handleGlobalKeydown, true);
         window.addEventListener('popstate', handleRouteChange, true);
         window.addEventListener('hashchange', handleRouteChange, true);
-        state.scanInterval = window.setInterval(() => {
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) return;
             handleRouteChange();
-            // 低频全量扫描只作为属性更新、ShadowRoot 重建等场景的兜底。
             scheduleFullScan();
-        }, CONFIG.scanIntervalMs);
+        });
+        state.scanInterval = window.setInterval(scanForMissedChanges, CONFIG.scanIntervalMs);
         ensureGlobalStyles();
         scheduleFullScan();
     }
