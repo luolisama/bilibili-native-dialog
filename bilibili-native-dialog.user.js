@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bilibili类原生查看对话
 // @namespace    https://github.com/luolisama/bilibili-native-dialog
-// @version      0.5.13
+// @version      0.5.14
 // @author       luolisama
 // @downloadURL  https://github.com/luolisama/bilibili-native-dialog/raw/refs/heads/main/bilibili-native-dialog.user.js?download=1
 // @updateURL    https://github.com/luolisama/bilibili-native-dialog/raw/refs/heads/main/bilibili-native-dialog.user.js?download=1
@@ -682,6 +682,95 @@
         }
     }
 
+    // The dialog is mounted under body, outside the clicked comment's theme scope.
+    function opaqueThemeColor(value) {
+        const css = (value || '').trim();
+        const hex = css.match(/^#([a-f\d]{3,4}|[a-f\d]{6}|[a-f\d]{8})$/i);
+        let rgb;
+        if (hex) {
+            const h = hex[1].length < 5 ? [...hex[1]].map(c => c + c).join('') : hex[1];
+            if (h.length === 8 && h.slice(6).toLowerCase() !== 'ff') return null;
+            rgb = [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16));
+        } else {
+            const m = css.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/i);
+            if (!m || (m[4] != null && Number(m[4]) !== 1)) return null;
+            rgb = m.slice(1, 4).map(Number);
+        }
+        const [r, g, b] = rgb.map(v => v <= 10.31475 ? v / 3294.6 : ((v / 255 + .055) / 1.055) ** 2.4);
+        return { css, luminance: .2126 * r + .7152 * g + .0722 * b };
+    }
+
+    function mountDialogTheme(panel, sourceLink) {
+        const node = panel.panel;
+        const parents = [];
+        for (let el = sourceLink || document.querySelector('bili-comments') || document.body;
+            el; el = el.parentElement || el.getRootNode()?.host) parents.push(el);
+        const reply = parents.find(el => isReplyHost(el));
+        const section = parents.find(el => el.localName === 'bili-comments');
+        const origin = reply || section || document.body;
+        const media = window.matchMedia('(prefers-color-scheme: dark)');
+        const darkSelector = '.dark,.bili_dark,[data-theme="dark" i],[data-dark_mode="true" i],[data-darkreader-scheme="dark" i]';
+        const lightSelector = '[data-theme="light" i],[data-dark_mode="false" i],[data-darkreader-scheme="light" i]';
+        let frame = 0;
+        const refresh = () => {
+            frame = 0;
+            if (!node.isConnected) return;
+            const local = origin.isConnected ? origin : document.body;
+            const base = getComputedStyle(local);
+            const rich = local.shadowRoot?.querySelector('bili-rich-text');
+            const face = rich ? opaqueThemeColor(getComputedStyle(rich).color) : null;
+            const token = name => opaqueThemeColor(base.getPropertyValue(name));
+            const nativeBg = token('--bg1') || token('--v_bg1');
+            const nativeFg = token('--text1') || token('--v_text1');
+            const rootBg = getComputedStyle(document.documentElement).getPropertyValue('--bg1').trim().toLowerCase();
+            const localOverride = nativeBg && nativeBg.css.toLowerCase() !== rootBg;
+            // Ignore the clicked toolbar/hover tint; sample the comment row and its actual backdrop.
+            const chain = local === document.body ? [document.body, document.documentElement] : parents.slice(parents.indexOf(local));
+            const painted = chain.map(el => ({ el, c: opaqueThemeColor(getComputedStyle(el).backgroundColor) })).find(v => v.c);
+            const localPaint = painted && painted.el !== document.body && painted.el !== document.documentElement;
+            const hint = chain.find(el => el.matches(darkSelector) || el.matches(lightSelector));
+            const isDark = c => c.luminance < .18;
+            const declared = base.colorScheme.trim();
+            const ratio = (a, b) => (Math.max(a.luminance, b.luminance) + .05) / (Math.min(a.luminance, b.luminance) + .05);
+            // A stale white canvas behind already-white native text is not proof of light mode.
+            const plausible = c => c && (!face || ratio(c, face) >= 3);
+            const dark = localPaint && plausible(painted.c) ? isDark(painted.c)
+                : localOverride && plausible(nativeBg) ? isDark(nativeBg)
+                : hint ? hint.matches(darkSelector) : plausible(painted?.c) ? isDark(painted.c)
+                : plausible(nativeBg) ? isDark(nativeBg) : /^(dark|light)$/.test(declared) ? declared === 'dark'
+                : face && face.luminance > .42 ? true : media.matches;
+            const from = dark ? ['#18191c','#e5e7eb','#b6bdc8'] : ['#fff','#18191c','#61666d'];
+            const bg = [(localPaint && painted.c), nativeBg, painted?.c].find(c => c && isDark(c) === dark) || opaqueThemeColor(from[0]);
+            const contrast = c => c && ratio(c, bg) >= 4.5;
+            const readable = (...colors) => colors.find(contrast)?.css || (bg.luminance < .18 ? '#fff' : '#000');
+            const fg = readable(face, nativeFg, opaqueThemeColor(from[1]));
+            const muted = readable(token('--text2'), token('--v_text2'), opaqueThemeColor(from[2]), opaqueThemeColor(fg));
+            const put = (key, value) => { if (node.style.getPropertyValue(key) !== value) node.style.setProperty(key, value); };
+            const mode = dark ? 'dark' : 'light';
+            if (node.dataset.bdvTheme !== mode) node.dataset.bdvTheme = mode;
+            put('--bdv-surface', bg.css);
+            put('--bdv-fg', fg);
+            put('--bdv-muted', muted);
+        };
+        const queue = () => { if (!frame && !document.hidden) frame = requestAnimationFrame(refresh); };
+        const observer = new MutationObserver(queue);
+        // Only inspect ancestors of the source, not the overlay/whole page on every comment mutation.
+        for (const el of parents) observer.observe(el, { attributes: true });
+        if (document.head) observer.observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','media','disabled'] });
+        document.addEventListener('visibilitychange', queue);
+        media.addEventListener('change', queue);
+        // Stylesheet loads, CSSOM edits and adopted shadow styles do not always emit DOM mutations.
+        const timer = window.setInterval(queue, 1500);
+        refresh();
+        return () => {
+            observer.disconnect();
+            media.removeEventListener('change', queue);
+            document.removeEventListener('visibilitychange', queue);
+            window.clearInterval(timer);
+            if (frame) cancelAnimationFrame(frame);
+        };
+    }
+
     function ensureGlobalStyles() {
         if (document.getElementById(GLOBAL_STYLE_ID)) return;
 
@@ -706,14 +795,23 @@
                 animation: bdv-fade-in .12s ease-out;
             }
             .bdv-dialog-panel {
+                --bdv-surface: #fff; --bdv-fg: #18191c; --bdv-muted: #61666d;
+                --bdv-line: #e3e5e7; --bdv-line-soft: #f1f2f3; --bdv-hover: #f1f2f3;
+                --bdv-accent-bg: #f1fbfe; --bdv-accent-line: #b3e8f7;
+                color-scheme: light;
+                /* The detached native reply renderers also consume the page's Bilibili tokens. */
+                --bg1: var(--bdv-surface); --bg1_float: var(--bdv-surface);
+                --text1: var(--bdv-fg); --text2: var(--bdv-muted); --text3: var(--bdv-muted);
+                --v_bg1: var(--bdv-surface); --v_bg1_float: var(--bdv-surface);
+                --v_text1: var(--bdv-fg); --v_text2: var(--bdv-muted); --v_text3: var(--bdv-muted);
                 width: min(660px, calc(100vw - 28px));
                 max-height: min(78vh, 720px);
                 display: flex;
                 flex-direction: column;
                 overflow: hidden;
-                color: #18191c;
-                background: #fff;
-                border: 1px solid rgba(0, 0, 0, .08);
+                color: var(--bdv-fg);
+                background: var(--bdv-surface);
+                border: 1px solid var(--bdv-line);
                 border-radius: 10px;
                 box-shadow: 0 14px 44px rgba(0, 0, 0, .22);
                 font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
@@ -724,7 +822,7 @@
                 align-items: center;
                 justify-content: space-between;
                 padding: 0 16px 0 20px;
-                border-bottom: 1px solid #f1f2f3;
+                border-bottom: 1px solid var(--bdv-line-soft);
                 font-size: 16px;
                 font-weight: 600;
             }
@@ -737,15 +835,15 @@
                 border: 0;
                 border-radius: 6px;
                 background: transparent;
-                color: #9499a0;
+                color: var(--bdv-muted);
                 font-size: 24px;
                 line-height: 1;
                 cursor: pointer;
             }
             .bdv-dialog-close:hover,
             .bdv-dialog-close:focus-visible {
-                color: #18191c;
-                background: #f1f2f3;
+                color: var(--bdv-fg);
+                background: var(--bdv-hover);
                 outline: none;
             }
             .bdv-dialog-body {
@@ -758,7 +856,7 @@
             .bdv-dialog-preview-line { margin: 0; padding: 9px 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
             .bdv-dialog-status {
                 padding: 28px 8px;
-                color: #9499a0;
+                color: var(--bdv-muted);
                 text-align: center;
                 font-size: 14px;
             }
@@ -768,7 +866,7 @@
                 display: block;
                 min-width: 0;
                 padding: 0;
-                border-bottom: 1px solid #f1f2f3;
+                border-bottom: 1px solid var(--bdv-line-soft);
             }
             .bdv-dialog-native-item:last-child { border-bottom: 0; }
             .bdv-dialog-native-item[data-current="true"] {
@@ -821,13 +919,13 @@
                 flex-direction: column;
                 gap: 8px;
                 padding: 12px 20px 14px;
-                border-top: 1px solid #f1f2f3;
-                background: rgba(255, 255, 255, .98);
+                border-top: 1px solid var(--bdv-line-soft);
+                background: var(--bdv-surface);
                 z-index: 2;
             }
             .bdv-dialog-composer[hidden] { display: none; }
             .bdv-dialog-composer-title {
-                color: #61666d;
+                color: var(--bdv-muted);
                 font-size: 12px;
             }
             .bdv-dialog-composer textarea {
@@ -836,10 +934,10 @@
                 box-sizing: border-box;
                 resize: vertical;
                 padding: 8px 10px;
-                border: 1px solid #e3e5e7;
+                border: 1px solid var(--bdv-line);
                 border-radius: 6px;
-                color: #18191c;
-                background: #fff;
+                color: var(--bdv-fg);
+                background: var(--bdv-surface);
                 font: inherit;
                 font-size: 13px;
                 line-height: 1.5;
@@ -873,10 +971,10 @@
                 width: 28px;
                 height: 26px;
                 padding: 0;
-                border: 1px solid #e3e5e7;
+                border: 1px solid var(--bdv-line);
                 border-radius: 5px;
-                color: #61666d;
-                background: #fff;
+                color: var(--bdv-muted);
+                background: var(--bdv-surface);
                 font: inherit;
                 font-size: 16px;
                 line-height: 1;
@@ -901,10 +999,10 @@
                 bottom: 62px;
                 box-sizing: border-box;
                 overflow: hidden;
-                border: 1px solid #e3e5e7;
+                border: 1px solid var(--bdv-line);
                 border-radius: 8px;
-                color: #18191c;
-                background: #fff;
+                color: var(--bdv-fg);
+                background: var(--bdv-surface);
                 box-shadow: 0 8px 28px rgba(0, 0, 0, .16);
                 z-index: 5;
             }
@@ -936,7 +1034,7 @@
                 gap: 2px;
                 overflow-x: auto;
                 padding: 7px 8px 0;
-                border-bottom: 1px solid #f1f2f3;
+                border-bottom: 1px solid var(--bdv-line-soft);
                 scrollbar-width: thin;
             }
             .bdv-dialog-emote-tab {
@@ -945,7 +1043,7 @@
                 padding: 5px 8px 7px;
                 border: 0;
                 border-bottom: 2px solid transparent;
-                color: #9499a0;
+                color: var(--bdv-muted);
                 background: transparent;
                 font: inherit;
                 font-size: 12px;
@@ -988,8 +1086,8 @@
             }
             .bdv-dialog-emote-button:hover,
             .bdv-dialog-emote-button:focus-visible {
-                border-color: #b3e8f7;
-                background: #f1fbfe;
+                border-color: var(--bdv-accent-line);
+                background: var(--bdv-accent-bg);
                 outline: none;
             }
             .bdv-dialog-emote-button img {
@@ -1001,7 +1099,7 @@
             .bdv-dialog-emote-empty,
             .bdv-dialog-mention-empty {
                 padding: 18px 12px;
-                color: #9499a0;
+                color: var(--bdv-muted);
                 text-align: center;
                 font-size: 12px;
             }
@@ -1009,9 +1107,9 @@
                 position: sticky;
                 top: 0;
                 padding: 10px 12px 8px;
-                border-bottom: 1px solid #f1f2f3;
-                color: #61666d;
-                background: #fff;
+                border-bottom: 1px solid var(--bdv-line-soft);
+                color: var(--bdv-muted);
+                background: var(--bdv-surface);
                 font-size: 12px;
                 z-index: 1;
             }
@@ -1022,12 +1120,12 @@
             }
             .bdv-dialog-mention-group + .bdv-dialog-mention-group {
                 margin-top: 4px;
-                border-top: 1px solid #f1f2f3;
+                border-top: 1px solid var(--bdv-line-soft);
                 padding-top: 4px;
             }
             .bdv-dialog-mention-group-title {
                 padding: 5px 8px 4px;
-                color: #9499a0;
+                color: var(--bdv-muted);
                 font-size: 12px;
             }
             .bdv-dialog-mention-item {
@@ -1038,7 +1136,7 @@
                 padding: 7px 8px;
                 border: 0;
                 border-radius: 5px;
-                color: #18191c;
+                color: var(--bdv-fg);
                 background: transparent;
                 font: inherit;
                 text-align: left;
@@ -1046,7 +1144,7 @@
             }
             .bdv-dialog-mention-item:hover,
             .bdv-dialog-mention-item:focus-visible {
-                background: #f1f2f3;
+                background: var(--bdv-hover);
                 outline: none;
             }
             .bdv-dialog-mention-avatar {
@@ -1055,7 +1153,7 @@
                 flex: 0 0 32px;
                 border-radius: 50%;
                 object-fit: cover;
-                background: #f1f2f3;
+                background: var(--bdv-hover);
             }
             .bdv-dialog-mention-content {
                 display: flex;
@@ -1072,7 +1170,7 @@
                 font-size: 12px;
             }
             .bdv-dialog-mention-fans {
-                color: #9499a0;
+                color: var(--bdv-muted);
                 font-size: 11px;
                 line-height: 16px;
             }
@@ -1081,7 +1179,7 @@
                 vertical-align: 1px;
             }
             .bdv-dialog-composer-count {
-                color: #9499a0;
+                color: var(--bdv-muted);
                 font-size: 12px;
             }
             .bdv-dialog-composer-buttons {
@@ -1091,10 +1189,10 @@
             .bdv-dialog-composer-button {
                 min-width: 56px;
                 padding: 5px 12px;
-                border: 1px solid #e3e5e7;
+                border: 1px solid var(--bdv-line);
                 border-radius: 6px;
-                color: #61666d;
-                background: #fff;
+                color: var(--bdv-muted);
+                background: var(--bdv-surface);
                 font: inherit;
                 font-size: 12px;
                 cursor: pointer;
@@ -1117,7 +1215,7 @@
                 line-height: 18px;
             }
             .bdv-dialog-error {
-                color: #9499a0;
+                color: var(--bdv-muted);
             }
             @keyframes bdv-fade-in {
                 from { opacity: 0; }
@@ -1143,76 +1241,10 @@
                     max-height: min(205px, calc(100vh - 178px));
                 }
             }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-panel {
-                color: #e5e7eb;
-                background: #18191c;
-                border-color: rgba(255, 255, 255, .08);
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-header,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-native-item {
-                border-color: #303236;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-close:hover,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-close:focus-visible {
-                color: #e5e7eb;
-                background: #303236;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-composer {
-                border-color: #303236;
-                background: rgba(24, 25, 28, .98);
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-composer textarea,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-composer-button {
-                border-color: #44474d;
-                color: #e5e7eb;
-                background: #18191c;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-tool-button,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-emote-panel,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-mention-panel {
-                border-color: #44474d;
-                color: #e5e7eb;
-                background: #18191c;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-emote-tabs,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-mention-title,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-mention-group + .bdv-dialog-mention-group {
-                border-color: #303236;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-emote-tab,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-tool-button {
-                color: #b6bdc8;
-                background: #18191c;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-emote-tab:hover,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-emote-tab:focus-visible,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-emote-tab[data-active="true"],
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-tool-button:hover,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-tool-button:focus-visible,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-tool-button[aria-expanded="true"] {
-                border-bottom-color: #00aeec;
-                border-color: #00aeec;
-                color: #00aeec;
-                background: rgba(0, 174, 236, .1);
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-emote-button:hover,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-emote-button:focus-visible,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-mention-item:hover,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-mention-item:focus-visible {
-                border-color: #36535e;
-                background: #303236;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-mention-group-title,
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-mention-fans {
-                color: #9499a0;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-mention-title {
-                background: #18191c;
-            }
-            :is(html.dark, body.dark, html[data-theme="dark"]) .bdv-dialog-composer-button--submit {
-                border-color: #00aeec;
-                color: #fff;
-                background: #00aeec;
+            .bdv-dialog-panel[data-bdv-theme="dark"] {
+                --bdv-line: #44474d; --bdv-line-soft: #303236; --bdv-hover: #303236;
+                --bdv-accent-bg: #22353d; --bdv-accent-line: #36535e;
+                color-scheme: dark;
             }
         `;
         mount.appendChild(style);
@@ -3221,6 +3253,7 @@
     }
 
     function closeDialogPanel() {
+        state.activePanel?.stopTheme?.();
         if (state.activePanel?.refreshTimer) {
             window.clearTimeout(state.activePanel.refreshTimer);
             state.activePanel.refreshTimer = null;
@@ -3533,9 +3566,12 @@
     }
 
     async function openDialogPanel(info, sourceLink) {
+        const themeSource = sourceLink || state.activePanel?.themeSource;
         closeDialogPanel();
         const panel = createPanel();
         state.activePanel = panel;
+        panel.themeSource = themeSource;
+        panel.stopTheme = mountDialogTheme(panel, themeSource);
         const controller = new AbortController();
         state.activeAbortController = controller;
         state.interactionControllers.add(controller);
